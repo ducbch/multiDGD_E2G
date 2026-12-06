@@ -9,7 +9,7 @@ silences a feature, refits the per-cell latent, decodes, and measures the predic
 the partner modality, then scores that change into a calibrated link statistic. multiDGD
 introduced this perturbation idea as a **proof of concept** (per-gene, small scale); multiDGD_E2G
 develops it into a usable tool with **two** additions: (1) a **perturbation mini-batched over
-cells** that runs it genome-wide with bounded GPU memory, and (2) an **accessibility-matched null** that keeps
+cells** that runs it genome-wide with bounded GPU memory, and (2) an **accessibility correction** that keeps
 the ranking from being dominated by peak accessibility.
 
 Method background: Schuster et al., *Nat Commun* 15, 10031 (2024),
@@ -28,7 +28,7 @@ concept.
 Two practical problems stand between that idea and a genome-wide tool: the perturbation's decode is
 too large for an ordinary GPU, and its raw effect is dominated by how accessible each peak already
 is. [Scalability](#scalability) and
-[Removing the accessibility bias](#removing-the-accessibility-bias-matched-null) are how
+[Removing the accessibility bias](#removing-the-accessibility-bias) are how
 multiDGD_E2G solves each. Everything else (model, decoder, training) is multiDGD's, wrapped
 behind a single adapter module, plus a calibrated significance score and peak-gene I/O.
 
@@ -63,7 +63,7 @@ difference is float32 summation order. Full details and a runtime reference are 
 
 ---
 
-## Removing the accessibility bias (matched null)
+## Removing the accessibility bias
 
 The raw perturbation effect is confounded by how accessible a peak already is. The model predicts
 each peak's accessibility as a fraction of the cell's total ATAC signal (the fractions sum to 1),
@@ -73,7 +73,7 @@ within 2 kb, giving a ranking **dominated by promoters and other highly accessib
 distal enhancers. multiDGD notes the same issue (`delta` "is not independent of mean availability",
 Schuster et al. 2024, Supplementary Fig. 21) but does not correct for it.
 
-multiDGD_E2G corrects it with an **accessibility-matched null** (`--bg matched`, the **default**): a
+multiDGD_E2G corrects it by default (`--bg matched`): a
 peak's effect is z-scored against other peaks of the **same predicted baseline accessibility**,
 instead of against random distal peaks. A highly accessible promoter peak is then judged only
 against equally accessible peaks, so it is no longer called significant just for being accessible
@@ -81,9 +81,16 @@ against equally accessible peaks, so it is no longer called significant just for
 association score is **flat with distance to the TSS**, and links are no longer promoter-dominated.
 The alternative `--bg random` skips this correction and is kept only for benchmark comparison.
 
+![Raw perturbation effect vs multiDGD_E2G score by distance to the TSS](fig/accessibility_bias_tss.png)
+
+*CD14 monocytes: the 135,718 gene–peak pairs within 50 kb of the gene's TSS, rolling mean over 1,000
+pairs; dashed line at 2 kb. The raw effect is about three times larger at promoters than beyond 2 kb
+(the curve multiDGD reports in Supplementary Fig. 20B); after the correction, the score no longer
+depends on distance.*
+
 See [DEEP_README](DEEP_README.md) for the exact procedure and how baseline accessibility is defined;
-the [workflow notebook](workflow/) shows a worked, eQTL-validated example (a distal enhancer that
-survives correction only under the matched null -- the random null's version of the same call
+the [workflow notebook](workflow/visualize_run.ipynb) shows a worked, eQTL-validated example (a distal
+enhancer that is detected only with the accessibility correction; the uncorrected `--bg random` run
 misses it entirely). Perturbation scores are still modest predictors genome-wide, so treat ranked
 links as candidates to confirm with orthogonal evidence.
 
@@ -255,7 +262,7 @@ more silenced features (peaks ≫ genes), so it is proportionally slower.
 
 | Background | Description |
 |------------|-------------|
-| `matched` (default) | Compare each peak's effect to peaks of the same predicted accessibility; controls for the accessibility bias (see [Removing the accessibility bias](#removing-the-accessibility-bias-matched-null)). |
+| `matched` (default) | Compare each peak's effect to peaks of the same predicted accessibility; controls for the accessibility bias (see [Removing the accessibility bias](#removing-the-accessibility-bias)). |
 | `random` | Compare to random distal peaks. More sensitive, but promoter-inflated; for benchmark comparison, not the discovery default. |
 
 ### `--cell-batch`: memory/speed knob
