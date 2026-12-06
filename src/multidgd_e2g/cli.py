@@ -7,11 +7,13 @@
         [--train | --load] [--direction gene2peak|peak2gene] [--bg matched|random] \
         [--cell-batch 8192] [--reuse-deltas] --out <links.tsv>
 
-`prep` converts a .h5ad/.h5mu into the flat export directory (the Seurat path is
-scripts/seurat_to_export.R). `link` loads/trains a multiDGD model, learns per-cell
-representations over all cells, runs the in-silico perturbation (silence each silenced feature,
-mini-batched over cells), and scores the deltas into a calibrated enhancer-gene link table. Deltas are
-cached so a null/sidedness change re-scores on CPU (--reuse-deltas) with no GPU.
+prep converts an .h5ad or .h5mu file into the export folder that link reads. For
+Seurat objects, use scripts/seurat_to_export.R instead.
+
+link loads or trains a multiDGD model, learns a representation for every cell, silences
+each candidate gene (or peak) in turn, and scores the changes into an enhancer-gene link
+table. The raw changes are cached, so rescoring with a different background
+(--reuse-deltas) runs on the CPU with no GPU needed.
 """
 from __future__ import annotations
 
@@ -26,21 +28,21 @@ from . import scoring
 
 
 def _log(msg):
-    """Print a progress line, flushing so it appears immediately under a scheduler."""
+    """Print a progress message, flushed so it shows up right away in job logs."""
     print(msg, flush=True)
 
 
 def link(args):
-    """Run the ``link`` subcommand: perturb a trained model and score enhancer-gene links.
+    """Run the link command: perturb a trained model and score enhancer-gene links.
 
-    Loads the flat export, loads or trains the multiDGD model, learns per-cell
-    representations over all cells, runs the in-silico perturbation (or reuses cached deltas
-    with ``--reuse-deltas``), scores under the chosen null, and writes the p2g table.
+    Reads the export folder, loads or trains the model, learns a representation for every
+    cell, runs the perturbation (or reuses cached deltas with --reuse-deltas), scores the
+    pairs and writes the link table.
 
     Parameters
     ----------
     args : argparse.Namespace
-        Parsed ``link`` arguments (see :func:`build_parser`).
+        Parsed arguments for link (see build_parser).
     """
     from . import perturbation
     from ._adapter import MultiDGDAdapter
@@ -75,7 +77,8 @@ def link(args):
         for nm, j in resp_index.items():
             cur[j] = nm
         if list(resp_names) != cur:
-            _log("ERROR: cached delta feature order != current candidates; recompute."); sys.exit(1)
+            _log("ERROR: the cached deltas do not match the current candidate features; "
+                 "rerun without --reuse-deltas."); sys.exit(1)
         keep_rows = [i for i, a in enumerate(kept) if a in groups]
         D, kept = D[keep_rows], [kept[i] for i in keep_rows]
     else:
@@ -114,7 +117,7 @@ def link(args):
 
 
 def prep(args):
-    """Convert a .h5ad / .h5mu into the flat export directory that `link` reads."""
+    """Run the prep command: convert an .h5ad or .h5mu file into the export folder for link."""
     import pandas as pd
     if args.mudata:
         adata = e2g_io.read_h5mu(args.mudata, rna=args.rna_mod, atac=args.atac_mod)
@@ -134,52 +137,57 @@ def prep(args):
 
     e2g_io.write_export(adata, args.out, pairs=pairs,
                         observable=args.observable, covariate=args.covariate)
-    note = "" if pairs is not None else "  (no pairs.csv — pass --pairs or --gtf, or add it before `link`)"
+    note = "" if pairs is not None else "  (no pairs.csv; pass --pairs or --gtf, or add it before running link)"
     _log(f"Wrote export -> {args.out}{note}")
 
 
 def build_parser():
-    """Build the ``multidgd-e2g`` argument parser with the ``prep`` and ``link`` subcommands.
+    """Build the argument parser for the prep and link commands.
 
     Returns
     -------
     argparse.ArgumentParser
-        Parser whose selected subcommand sets ``args.func`` to :func:`prep` or :func:`link`.
+        Parser that sets args.func to prep or link, depending on the command given.
     """
     p = argparse.ArgumentParser(prog="multidgd-e2g", description="Genome-wide enhancer-gene "
                                 "linking via multiDGD in-silico perturbation.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pp = sub.add_parser("prep", help="convert .h5ad/.h5mu -> the flat export directory")
+    pp = sub.add_parser("prep", help="convert an .h5ad or .h5mu file into the export folder for link")
     src = pp.add_mutually_exclusive_group(required=True)
-    src.add_argument("--adata", help="multi-modal .h5ad (var has modality/feature_types)")
-    src.add_argument("--mudata", help=".h5mu with RNA + ATAC modalities")
-    pp.add_argument("--out", required=True, help="output export directory")
-    pp.add_argument("--observable", default="observable", help="obs column for cell type")
-    pp.add_argument("--covariate", default=None, help="obs column for batch (-> covariate_sample)")
-    pp.add_argument("--rna-mod", default="rna", help="MuData RNA modality key")
-    pp.add_argument("--atac-mod", default="atac", help="MuData ATAC modality key")
+    src.add_argument("--adata", help="combined RNA and ATAC .h5ad file (var needs a modality "
+                                     "or feature_types column)")
+    src.add_argument("--mudata", help=".h5mu file with RNA and ATAC modalities")
+    pp.add_argument("--out", required=True, help="output export folder")
+    pp.add_argument("--observable", default="observable", help="obs column with cell types")
+    pp.add_argument("--covariate", default=None,
+                    help="obs column with batch or sample labels, used for batch correction")
+    pp.add_argument("--rna-mod", default="rna", help="name of the RNA modality in the .h5mu file")
+    pp.add_argument("--atac-mod", default="atac", help="name of the ATAC modality in the .h5mu file")
     pgrp = pp.add_mutually_exclusive_group()
-    pgrp.add_argument("--pairs", help="candidate pairs CSV (columns gene,peak)")
-    pgrp.add_argument("--gtf", help="GTF to generate candidate pairs from gene TSS windows")
-    pp.add_argument("--distance", type=int, default=250_000, help="TSS window for --gtf pairs")
+    pgrp.add_argument("--pairs", help="CSV of candidate pairs, with columns gene and peak")
+    pgrp.add_argument("--gtf", help="GTF file used to pair each gene with the peaks near its TSS")
+    pp.add_argument("--distance", type=int, default=250_000,
+                    help="maximum distance from the TSS in bp, for --gtf pairs")
     pp.set_defaults(func=prep)
 
-    lk = sub.add_parser("link", help="run perturbation + scoring")
-    lk.add_argument("--input-dir", required=True, help="flat export dir (see io.read_export)")
-    lk.add_argument("--save-dir", required=True, help="dir for the model checkpoint + delta cache")
+    lk = sub.add_parser("link", help="run the perturbation and score enhancer-gene links")
+    lk.add_argument("--input-dir", required=True,
+                    help="export folder written by prep or scripts/seurat_to_export.R")
+    lk.add_argument("--save-dir", required=True, help="folder for the saved model and cached deltas")
     lk.add_argument("--model-name", required=True)
-    lk.add_argument("--out", required=True, help="output p2g .tsv")
+    lk.add_argument("--out", required=True, help="output link table (.tsv)")
     g = lk.add_mutually_exclusive_group()
     g.add_argument("--train", dest="load", action="store_false", help="train a new model")
-    g.add_argument("--load", dest="load", action="store_true", help="load cached model (default)")
+    g.add_argument("--load", dest="load", action="store_true", help="load a saved model (default)")
     lk.set_defaults(load=True)
     lk.add_argument("--direction", choices=["gene2peak", "peak2gene"], default="gene2peak")
     lk.add_argument("--bg", choices=["matched", "random"], default="matched",
-                    help="null background. 'matched' (default): accessibility-matched, "
-                         "controls for peak accessibility (like Signac/FigR). 'random': random "
-                         "distal peaks -- more sensitive but its rankings are inflated by "
-                         "promoter/high-accessibility peaks; use for benchmark parity only.")
+                    help="background for the test. matched (default): compare each peak with "
+                         "peaks of similar accessibility, as Signac and FigR do. random: "
+                         "compare with any non-candidate peaks; more sensitive, but highly "
+                         "accessible peaks such as promoters rank too high. Mainly for "
+                         "benchmarking.")
     lk.add_argument("--batch-correct", action="store_true")
     lk.add_argument("--latent-dim", type=int, default=20)
     lk.add_argument("--n-epochs", type=int, default=500)
@@ -196,12 +204,12 @@ def build_parser():
 
 
 def main(argv=None):
-    """Entry point for the ``multidgd-e2g`` console script.
+    """Entry point for the multidgd-e2g command.
 
     Parameters
     ----------
     argv : list of str or None, optional
-        Argument vector to parse; defaults to ``sys.argv`` when None.
+        Arguments to parse; None uses sys.argv.
     """
     args = build_parser().parse_args(argv)
     args.func(args)

@@ -1,43 +1,44 @@
-"""multiDGD_E2G: genome-wide enhancer-gene linking via multiDGD in-silico perturbation.
+"""multiDGD_E2G: genome-wide enhancer-gene linking by in-silico perturbation with multiDGD.
 
-multiDGD (Schuster et al., Nat Commun 2024) introduced in-silico perturbation as a proof of
-concept for linking regulatory regions to genes. multiDGD_E2G develops that into a scalable,
-genome-wide enhancer-gene linking tool: it silences each feature on a trained multiDGD model,
-reads the partner modality's predicted change (mini-batched over cells so memory scales with the batch size,
-not the cell count), and scores the change into calibrated link statistics.
+multiDGD (Schuster et al., Nat Commun 2024) showed that silencing a feature in a trained
+model and watching the other modality respond can point to regulatory links. multiDGD_E2G
+turns that idea into a genome-wide tool. It silences each gene (or peak) in turn, measures
+the predicted change in the other modality while processing cells in batches to keep GPU
+memory in check, and scores each change into a p-value.
 
-Public API:
+Main functions:
     from multidgd_e2g import MultiDGDAdapter, compute_deltas, score_from_deltas, records_to_p2g
     from multidgd_e2g import io
 """
 from .scoring import score_from_deltas, records_to_p2g, bh_fdr
 from . import io
 
-# torch-backed symbols are imported lazily so I/O (e.g. `prep`) works without the GPU stack.
+# The torch-based functions are imported only when first used, so the I/O helpers and the
+# prep command work without torch installed.
 _LAZY = {"MultiDGDAdapter": "._adapter",
          "compute_deltas": ".perturbation", "compute_cell_deltas": ".perturbation"}
 
 
 def __getattr__(name):
-    """Lazily import the torch-backed public symbols on first access (PEP 562).
+    """Import the torch-based functions the first time they are accessed.
 
-    Keeps ``import multidgd_e2g`` and the I/O helpers usable without importing torch/multiDGD,
-    so ``prep`` and the format converters run on a machine without the GPU stack.
+    This keeps the package import and the I/O helpers usable on a machine without torch or
+    multiDGD.
 
     Parameters
     ----------
     name : str
-        Attribute being accessed on the package.
+        Name of the attribute being accessed.
 
     Returns
     -------
     Any
-        The resolved attribute.
+        The requested function or class.
 
     Raises
     ------
     AttributeError
-        If ``name`` is not a lazily exported symbol.
+        If name is not one of the lazily imported names.
     """
     if name in _LAZY:
         import importlib

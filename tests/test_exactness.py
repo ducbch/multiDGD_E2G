@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Exactness test: mini-batching over cells must not change results.
+"""Check that processing cells in batches does not change the results.
 
-Loads a trained model, learns representations ONCE, then computes deltas whole-batch
-(cell_batch=n) vs a small cell_batch on the identical reps, and reports the max per-pair
-difference in delta / zscore / score plus top-N rank overlap. Mini-batching over cells is a memory
-layout change only, so differences should be float round-off (~1e-5) with identical ranking.
+Loads a trained model, learns the cell representations once, then computes the deltas two
+ways from those same representations: all cells at once, and in small batches. Reports the
+largest per-pair difference in delta, z-score and score, and how many of the top pairs
+agree. The differences should be float rounding only (around 1e-5), with the same ranking.
 
-Usage (needs a trained multiDGD model + its export dir):
+Usage (needs a trained multiDGD model and its export folder):
   python tests/test_exactness.py --input-dir <export> --save-dir <models> \
       --model-name dgd_x [--batch-correct] [--max-silenced 200] [--small-batch 512]
 """

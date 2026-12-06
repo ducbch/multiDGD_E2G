@@ -1,11 +1,11 @@
-"""Adapter isolating every multiDGD-internal touchpoint behind a stable interface.
+"""All direct calls into multiDGD live in this module.
 
-multiDGD_E2G consumes a trained multiDGD model but calls some of its internals (the
-decoder, the learned representations, the test dataset tensors). Keeping all of that in
-this one module means an upstream multiDGD API change only requires fixing this file.
+multiDGD_E2G uses a trained multiDGD model and needs a few of its internals: the decoder,
+the learned cell representations, and the stored count data. Keeping every one of those
+calls here means a change in multiDGD's code only needs fixing in this file.
 
-The scientific model (decoder, GMM, representations, training) is entirely multiDGD's --
-this adapter only wires it to the perturbation engine.
+The model itself (decoder, mixture prior, representations and training) is entirely
+multiDGD's. This module only connects it to the perturbation code.
 """
 from __future__ import annotations
 
@@ -13,36 +13,36 @@ import torch
 
 
 class MultiDGDAdapter:
-    """Thin wrapper over a trained ``multiDGD.DGD`` model."""
+    """Thin wrapper around a trained multiDGD.DGD model."""
 
     def __init__(self, model):
-        """Wrap an already-constructed ``multiDGD.DGD`` instance.
+        """Wrap an existing multiDGD.DGD model.
 
         Parameters
         ----------
         model : multiDGD.DGD
-            A trained (or freshly built) multiDGD model.
+            A trained (or newly built) multiDGD model.
         """
         self.model = model
 
-    # --- construction / training (multiDGD's own code) ---
+    # Loading and training use multiDGD's own code.
     @classmethod
     def load(cls, adata, save_dir, model_name):
-        """Load a trained multiDGD checkpoint and wrap it.
+        """Load a saved multiDGD model and wrap it.
 
         Parameters
         ----------
         adata : anndata.AnnData
-            The dataset the model was trained on (same object layout as training).
+            The data the model was trained on, in the same layout.
         save_dir : str
-            Directory holding ``<model_name>.pt`` and ``<model_name>_hyperparameters.json``.
+            Folder holding <model_name>.pt and <model_name>_hyperparameters.json.
         model_name : str
-            Base name of the saved model.
+            Name the model was saved under.
 
         Returns
         -------
         MultiDGDAdapter
-            Adapter wrapping the loaded model.
+            The loaded model, wrapped.
         """
         import multiDGD
         return cls(multiDGD.DGD.load(data=adata, save_dir=save_dir, model_name=model_name))
@@ -55,24 +55,25 @@ class MultiDGDAdapter:
         Parameters
         ----------
         adata : anndata.AnnData
-            Multi-modal [RNA|ATAC] dataset (see :func:`io.build_anndata`).
+            Combined RNA and ATAC data (see io.build_anndata).
         save_dir : str
-            Directory to write the checkpoint into.
+            Folder to save the model in.
         model_name : str
-            Base name for the saved model.
+            Name to save the model under.
         latent_dim : int, optional
-            Latent dimensionality (default 20).
+            Size of the latent space (default 20).
         n_components : int or None, optional
-            Number of GMM components; pass the cell-type count, or None to let multiDGD choose.
+            Number of mixture components, usually the number of cell types. None lets
+            multiDGD decide.
         n_epochs : int, optional
-            Training epoch cap; early stopping may finish sooner (default 500).
+            Maximum training epochs; early stopping may end sooner (default 500).
         random_seed : int, optional
-            Seed for reproducibility (default 0).
+            Random seed (default 0).
 
         Returns
         -------
         MultiDGDAdapter
-            Adapter wrapping the trained, saved model.
+            The trained and saved model, wrapped.
         """
         import multiDGD
         params = {"latent_dimension": int(latent_dim)}
@@ -85,50 +86,52 @@ class MultiDGDAdapter:
         return cls(model)
 
     def learn_test_representations(self, adata, n_epochs=20):
-        """Learn per-cell latent representations for the given cells (multiDGD's predict)."""
+        """Learn a latent representation for each cell in adata (multiDGD's predict step)."""
         self.model.predict(testdata=adata, n_epochs=n_epochs)
 
-    # --- accessors used by the perturbation engine ---
+    # Accessors used by the perturbation code.
     @property
     def counts(self):
-        """Dense n_cells x total_features count tensor on CPU (kept off the GPU)."""
+        """Dense cells x features count matrix, kept on the CPU."""
         return self.model.test_set.data
 
     @property
     def library(self):
-        """Per-cell library sizes (n_cells x n_modalities) used to scale the decoder output."""
+        """Per-cell library size for each modality, used to scale the decoder output."""
         return self.model.test_set.library
 
     @property
     def modality_switch(self) -> int:
-        """Column index separating the RNA block from the ATAC block in the count matrix."""
+        """Column where the RNA features end and the ATAC features begin."""
         return int(self.model.test_set.modality_switch)
 
     @property
     def test_rep(self):
-        """The learned per-cell latent representation (multiDGD ``RepresentationLayer``)."""
+        """The learned per-cell latent representation."""
         return self.model.test_rep
 
     @property
     def has_correction(self) -> bool:
-        """Whether the model carries a covariate (batch) correction model and its test rep."""
+        """Whether the model includes a batch-correction component."""
         return (getattr(self.model, "correction_gmm", None) is not None) and \
                (getattr(self.model, "correction_test_rep", None) is not None)
 
     @property
     def correction_z(self):
-        """Detached correction (covariate) latent, or None if the model has no correction."""
+        """Batch-correction latent for each cell (not trained further), or None."""
         return self.model.correction_test_rep.z.detach() if self.has_correction else None
 
     def decode_z(self, z_rows, corr_rows):
-        """Decode a subset of cells from their latent rows (+ correction rows).
+        """Decode a subset of cells from their latent rows.
 
-        Mirrors ``predict_from_representation`` on a slice. Returns a list [gex, atac] of
-        per-cell softmax outputs.
+        Does the same as multiDGD's predict_from_representation, for a slice of cells. The
+        batch-correction rows, if given, are concatenated to z. Returns [rna, atac], each a
+        per-cell softmax over that modality's features (every row sums to 1).
         """
         z = z_rows if corr_rows is None else torch.cat((z_rows, corr_rows), dim=1)
         return self.model.decoder(z)
 
     def decoder_loss(self, y_mod, target, scale, mod_id, gene_id):
-        """multiDGD's reconstruction loss for one feature (used by the rep refit)."""
+        """multiDGD's reconstruction loss for a single feature, used when updating the
+        representations."""
         return self.model.decoder.loss(y_mod, target, scale=scale, mod_id=mod_id, gene_id=gene_id)

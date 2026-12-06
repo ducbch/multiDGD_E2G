@@ -1,18 +1,37 @@
-"""Score perturbation deltas into calibrated enhancer-gene link statistics.
+"""Score perturbation deltas into enhancer-gene link statistics.
 
-The p-value uses an empirical background null (the same idea Signac LinkPeaks and FigR
-use), so the raw delta need not follow any distribution: for each silenced feature, the cis targets'
-delta is compared against a background set of distal response features. `zscore` is a
-descriptive z relative to that background (`(mean(delta_bg) - delta_cis)/sd(delta_bg)`, so an
-activating link (delta < 0) gives a large positive z), but `pvalue` is **not** read off a normal
-table from that z: the backgrounds are measurably leptokurtic (real runs show excess kurtosis
-up to ~3.5, not 0), so a normal-tail p-value understates the true tail probability by 1-2 orders
-of magnitude once z is large. Instead `pvalue` comes from the background's own empirical rank,
-extrapolated past the empirical resolution with a Generalized Pareto tail fit (peaks-over-
-threshold; Hosking & Wallis 1987 method-of-moments estimator) rather than an assumed Gaussian
-tail. `twosided_pvalue` is the same treatment on both tails. This step is pure CPU and
-null-agnostic vs the cached deltas -- changing the null (random vs accessibility-matched), n_bg,
-bins, or sidedness only reruns this.
+Setup. For a silenced feature f with candidate targets T_f, row f of D holds delta_j for
+every response feature j (see perturbation.py). Each candidate j in T_f is tested against a
+background sample B of n_bg response features drawn from outside T_f:
+
+  - Matched background (default). Response features are split into quantile bins of
+    log(p0), where p0_j is the baseline predicted share of j, a proxy for accessibility. B
+    is drawn from j's own bin, widened to neighbouring bins until enough non-candidates are
+    available. This removes the dependence of delta on baseline accessibility. It is similar
+    in spirit to the background-peak matching in Signac LinkPeaks and FigR, which match on
+    GC content and accessibility; here the match is on accessibility only.
+  - Random background. B is one random sample of non-candidates, shared by every target of
+    f.
+
+Statistics. With m and s the mean and standard deviation (ddof = 1) of {delta_b : b in B},
+
+    z_j = (m - delta_j) / s,
+
+so an activating link (silencing the gene lowers the peak, delta_j < 0) has z_j > 0. z is
+descriptive only and is not converted to a p-value through the normal distribution: the
+background deltas are leptokurtic (excess kurtosis up to about 3.5 in real runs), and a
+normal-tail p-value then understates the tail probability by one to two orders of magnitude
+at large z.
+
+The one-sided p-value is P(delta_B <= delta_j), estimated from B without a parametric model
+for the bulk (see _tail_pvalue): the add-one empirical tail proportion, extended beyond its
+resolution limit 1 / (n_bg + 1) by a peaks-over-threshold Generalized Pareto fit with
+L-moment estimates (Hosking and Wallis 1987). The two-sided p-value is
+2 * min(lower tail, upper tail), capped at 1. Benjamini-Hochberg FDR is applied across all
+tested pairs in records_to_p2g.
+
+Scoring runs on the CPU from cached deltas, so changing the background, n_bg or the number
+of bins does not require rerunning the perturbation.
 """
 from __future__ import annotations
 
@@ -23,7 +42,12 @@ EPS = 1e-12
 
 
 def _gpd_sf(y, xi, sigma):
-    """Survival function of a Generalized Pareto distribution at y >= 0."""
+    """Survival function P(Y > y) of a Generalized Pareto distribution, for y >= 0.
+
+    Uses the convention in which shape xi > 0 gives a heavy (Pareto-type) tail:
+    P(Y > y) = (1 + xi * y / sigma)^(-1 / xi), with the limit exp(-y / sigma) as xi -> 0,
+    and 0 beyond the upper endpoint -sigma / xi when xi < 0.
+    """
     if sigma <= 0:
         return 0.0
     if abs(xi) < 1e-8:
@@ -35,11 +59,21 @@ def _gpd_sf(y, xi, sigma):
 
 
 def _lmom_gpd(exceed):
-    """L-moment estimator (Hosking & Wallis 1987) for a zero-threshold GPD fit to ``exceed``.
+    """L-moment estimates (xi, sigma) of a Generalized Pareto distribution with location 0.
 
-    Preferred over ordinary moment-matching for the GPD: substantially less variance in the
-    small samples (tens of points) this function is called on. Returns ``None`` if the sample
-    cannot support a stable estimate.
+    Following Hosking and Wallis (1987): from the ordered sample x_(1) <= ... <= x_(n), the
+    unbiased probability-weighted moments are b0 = mean(x) and
+    b1 = (1 / n) * sum_i [(i - 1) / (n - 1)] * x_(i), giving the first two L-moments
+    l1 = b0 and l2 = 2 * b1 - b0. For the GPD, l1 = sigma / (1 - xi) and
+    l2 = sigma / ((1 - xi) * (2 - xi)), so
+
+        xi = 2 - l1 / l2,    sigma = l1 * (l1 / l2 - 1).
+
+    xi follows the sign convention of _gpd_sf (xi > 0 is heavy-tailed); Hosking's shape
+    parameter is k = -xi. Hosking and Wallis found these estimators more reliable than
+    maximum likelihood for samples of a few hundred or fewer; here the fit uses a few dozen
+    exceedances. Returns None when l2 <= 0 or sigma <= 0 (the latter means xi >= 1, where
+    the mean is infinite and the L-moments do not exist).
     """
     x = np.sort(exceed)
     n = x.size
@@ -49,7 +83,7 @@ def _lmom_gpd(exceed):
     l1, l2 = b0, 2.0 * b1 - b0
     if l2 <= 0:
         return None
-    xi = l1 / l2 - 2.0
+    xi = 2.0 - l1 / l2
     sigma = l1 * (l1 / l2 - 1.0)
     if sigma <= 0:
         return None
@@ -57,34 +91,38 @@ def _lmom_gpd(exceed):
 
 
 def _tail_pvalue(bg, x, tail_frac=0.1, min_exceed=30):
-    """Upper-tail p-value of ``x`` within background sample ``bg``.
+    """Upper-tail p-value P(X >= x) of x against the background sample bg.
 
-    Uses the empirical rank when ``x`` sits below the tail threshold, when too few exceedances
-    are available to fit a tail, or when the fitted tail is bounded (shape < 0) and ``x`` falls
-    beyond its finite endpoint -- a small exceedance sample cannot support extrapolating past a
-    fitted hard boundary, so that case backs off to the empirical rank rather than overclaiming
-    "impossible". Otherwise uses a Generalized Pareto peaks-over-threshold extrapolation
-    (L-moment estimator, Hosking & Wallis 1987) beyond the threshold -- avoiding the normal-tail
-    assumption, since the observed backgrounds are measurably heavier-tailed than Gaussian.
+    Let n = len(bg), u the (1 - tail_frac) sample quantile of bg, and N_u the number of
+    exceedances bg > u.
+
+      - If x <= u, or N_u < min_exceed, or the GPD fit fails, return the add-one empirical
+        estimate p = (1 + #{b in bg : b >= x}) / (n + 1). It is never zero; its minimum is
+        1 / (n + 1).
+      - Otherwise fit a GPD to the exceedances {b - u : b > u} with _lmom_gpd and return the
+        peaks-over-threshold estimate p = (N_u / n) * P_GPD(Y > x - u), which can go below
+        1 / (n + 1) for extreme x.
+      - If the fit is bounded (xi < 0) and x - u is at or beyond the fitted endpoint
+        -sigma / xi, return the empirical estimate instead: a few dozen exceedances cannot
+        support the claim that x is impossible.
+
+    Lower-tail p-values are obtained by passing (-bg, -x).
 
     Parameters
     ----------
     bg : numpy.ndarray
         Background sample.
     x : float
-        Value whose upper-tail probability within ``bg`` is estimated.
+        Observed value.
     tail_frac : float, optional
-        Fraction of ``bg`` treated as the tail region for the GPD fit (default 0.1).
+        Fraction of bg above the threshold u (default 0.1, i.e. u is the 90th percentile).
     min_exceed : int, optional
-        Minimum exceedances required to fit the GPD tail; falls back to the empirical rank
-        below this (default 30).
+        Minimum N_u required to fit the GPD (default 30).
 
     Returns
     -------
     float
-        One-sided upper-tail p-value: the empirical rank (floored at ``1/(len(bg)+1)``), or the
-        fitted Generalized Pareto tail probability beyond the threshold -- which can and should
-        go below the empirical floor for a genuinely extreme ``x``.
+        The p-value; in the GPD branch it is clipped to [1e-300, 1].
     """
     n = bg.size
 
@@ -103,7 +141,7 @@ def _tail_pvalue(bg, x, tail_frac=0.1, min_exceed=30):
     xi, sigma = fit
     y = x - thresh
     if xi < 0 and y >= -sigma / xi:
-        return emp()          # beyond the fitted bounded tail's support -- can't trust that far
+        return emp()          # x - u at or beyond the fitted endpoint -sigma / xi
     tail_prob = exceed.size / n
     p = tail_prob * _gpd_sf(y, xi, sigma)
     return float(np.clip(p, 1e-300, 1.0))
@@ -111,48 +149,57 @@ def _tail_pvalue(bg, x, tail_frac=0.1, min_exceed=30):
 
 def score_from_deltas(D, kept, p0, groups, resp_index, direction,
                       n_bg=500, seed=0, match_bg=True, n_bins=25, log=print):
-    """Turn per-silenced-feature deltas into per-pair z-scores and p-values under a null.
+    """Compute z-scores and one- and two-sided p-values for every candidate pair.
 
-    Each candidate (cis) target's delta is z-scored against a background set of response
-    features: ``z = (mean(delta_bg) - delta) / sd(delta_bg)``, so an activating link
-    (delta < 0) yields a large positive z. The p-value is the one-sided activating tail, with
-    a two-sided variant also returned.
+    For each kept silenced feature f and each candidate j in groups[f], a background sample
+    B is drawn (see match_bg), and
+
+        zscore          = (mean(delta_B) - delta_j) / sd(delta_B)     (ddof = 1)
+        pvalue          = P(delta_B <= delta_j)                        (activating side)
+        twosided_pvalue = min(1, 2 * min(P(delta_B <= delta_j), P(delta_B >= delta_j)))
+
+    with both tail probabilities estimated by _tail_pvalue. sd(delta_B) is floored at 1e-12.
 
     Parameters
     ----------
     D : numpy.ndarray
-        Float32 array (n_kept x n_resp) of mean deltas, one row per silenced feature.
+        Deltas, shape (n_kept, n_response); row k belongs to kept[k].
     kept : list
-        Silenced-feature names in ``D`` row order.
+        Silenced feature names, in the row order of D.
     p0 : numpy.ndarray
-        Baseline predicted softmax share per response feature (used only when ``match_bg``).
+        Baseline predicted share of each response feature, shape (n_response,). Only used
+        when match_bg is True.
     groups : dict
-        ``{silenced_feature -> [response_feature, ...]}`` candidate targets to score.
+        Candidate targets T_f for each silenced feature f.
     resp_index : dict
-        Response-feature name -> column index in ``D``.
+        Maps each response feature name to its column in D.
     direction : str
-        ``"gene2peak"`` or ``"peak2gene"`` (sets which name becomes peak vs gene).
+        "gene2peak" or "peak2gene"; decides which name is the peak and which is the gene.
     n_bg : int, optional
-        Background response features drawn per candidate (default 500).
+        Background sample size |B| (default 500).
     seed : int, optional
-        Seed for background sampling (default 0).
+        Seed for the background draws (default 0).
     match_bg : bool, optional
-        If True (default), draw the background from the candidate's own baseline-accessibility
-        bin (log ``p0``), controlling for peak accessibility like Signac/FigR, so a
-        high-accessibility promoter peak is not called significant merely for being accessible.
-        If False, use a random distal-feature background per silenced feature -- more sensitive,
-        but its rankings are inflated by promoter/high-accessibility peaks (kept for benchmark
-        parity).
+        If True (default), use the accessibility-matched background: response features are
+        grouped into n_bins quantile bins of log(p0), and B is a random sample of n_bg
+        non-candidates from j's own bin, widened symmetrically to neighbouring bins until at
+        least n_bg non-candidates are available. This keeps a highly accessible promoter
+        peak from being called a link just for being open. If False, B is a single random
+        sample of n_bg non-candidates per silenced feature, shared by all its candidates.
+        That is more sensitive, but its rankings favour highly accessible peaks; it is kept
+        mainly for benchmarking.
     n_bins : int, optional
-        Number of log-``p0`` bins for the matched null (default 25; capped by feature count).
+        Number of log(p0) quantile bins (default 25), capped at
+        max(2, n_response // (2 * n_bg)) so that each bin holds at least about 2 * n_bg
+        features.
     log : callable, optional
-        Logging function (default ``print``).
+        Function used for progress messages (default print).
 
     Returns
     -------
     list of dict
-        One record per scored pair with keys: ``peak``, ``gene``, ``delta``, ``zscore``,
-        ``pvalue`` (one-sided), ``twosided_pvalue``.
+        One record per pair, with keys peak, gene, delta, zscore, pvalue and
+        twosided_pvalue.
     """
     n_resp = D.shape[1]
     rng = np.random.default_rng(seed)
@@ -199,9 +246,9 @@ def score_from_deltas(D, kept, p0, groups, resp_index, direction,
                     sd = EPS
             else:
                 bgv, mu, sd = bgv_g, mu_g, sd_g
-            z = (mu - delta) / sd                 # activating (delta<0) -> z>0, descriptive only
-            p1 = _tail_pvalue(-bgv, -delta)        # 1-sided activating tail (delta unusually low)
-            p_hi = _tail_pvalue(bgv, delta)        # opposite tail (delta unusually high)
+            z = (mu - delta) / sd                 # descriptive only; not mapped to a p-value
+            p1 = _tail_pvalue(-bgv, -delta)        # P(delta_B <= delta), via the upper tail of -delta
+            p_hi = _tail_pvalue(bgv, delta)        # P(delta_B >= delta)
             p2 = min(1.0, 2.0 * min(p1, p_hi))
             peak, gene = (t, silenced) if direction == "gene2peak" else (silenced, t)
             records.append(dict(peak=peak, gene=gene, delta=delta,
@@ -210,10 +257,11 @@ def score_from_deltas(D, kept, p0, groups, resp_index, direction,
 
 
 def bh_fdr(pvals):
-    """Benjamini-Hochberg adjusted p-values (q-values).
+    """Benjamini-Hochberg adjusted p-values.
 
-    Matches R's ``p.adjust(method="BH")``: the rank factor is ``m / i`` with ``i`` the
-    ascending rank (1..m), and a reverse cumulative minimum enforces monotonicity.
+    For ordered p-values p_(1) <= ... <= p_(m), the adjusted value is
+    q_(i) = min over k >= i of (m / k) * p_(k), clipped to [0, 1]. Identical to R's
+    p.adjust(method = "BH").
 
     Parameters
     ----------
@@ -223,7 +271,7 @@ def bh_fdr(pvals):
     Returns
     -------
     numpy.ndarray
-        BH q-values in the input order, clipped to [0, 1].
+        Adjusted p-values q, in the input order.
     """
     p = np.asarray(pvals, float)
     m = len(p)
@@ -236,28 +284,29 @@ def bh_fdr(pvals):
 
 
 def records_to_p2g(records):
-    """Format scored records into the standard p2g DataFrame.
+    """Build the final link table from scored records.
 
-    Adds BH FDR (one- and two-sided), the ``score`` (-log10 p) ranking column, the ``link_dir``
-    sign, and the peak coordinates parsed from the ``chr-start-end`` id.
+    Adds fdr and twosided_fdr (Benjamini-Hochberg over all pairs in records),
+    score = -log10(max(pvalue, 1e-300)), link_dir = -sign(delta) (+1 activating, -1
+    repressive, 0 when delta = 0), and the peak coordinates parsed from chr-start-end ids
+    (a "chr" prefix is added when missing).
 
     Parameters
     ----------
     records : list of dict
-        Output of :func:`score_from_deltas`.
+        Output of score_from_deltas.
 
     Returns
     -------
     pandas.DataFrame
-        Columns: ``peak``, ``peak_chr``, ``peak_start``, ``peak_end``, ``gene``, ``score``,
-        ``delta``, ``zscore``, ``pvalue``, ``fdr``, ``twosided_pvalue``, ``twosided_fdr``,
-        ``link_dir`` (+1 activating / -1 repressive).
+        Columns peak, peak_chr, peak_start, peak_end, gene, score, delta, zscore, pvalue,
+        fdr, twosided_pvalue, twosided_fdr and link_dir.
     """
     df = pd.DataFrame.from_records(records)
     df["fdr"] = bh_fdr(df["pvalue"].values)
     df["twosided_fdr"] = bh_fdr(df["twosided_pvalue"].values)
-    df["score"] = -np.log10(df["pvalue"].clip(lower=1e-300))     # higher = more significant
-    df["link_dir"] = -np.sign(df["delta"]).astype(int)          # +1 activating, -1 repressive
+    df["score"] = -np.log10(df["pvalue"].clip(lower=1e-300))
+    df["link_dir"] = -np.sign(df["delta"]).astype(int)
     parts = df["peak"].str.split("-", n=2, expand=True)
     df["peak_chr"], df["peak_start"], df["peak_end"] = parts[0], parts[1].astype(int), parts[2].astype(int)
     if not df["peak_chr"].str.startswith("chr").all():

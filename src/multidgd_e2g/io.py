@@ -1,17 +1,17 @@
-"""I/O: build the AnnData multiDGD expects, convert between formats, generate candidate
-peak-gene pairs, and group them for a perturbation direction.
+"""Reading and writing data, and building candidate peak-gene pairs.
 
-Ingestion paths:
-  * `read_export` reads the flat mtx/csv export directory `link` consumes
-    (rna_counts.mtx, atac_counts.mtx, features, barcodes, obs, [pairs]).
-  * `read_h5ad` / `read_h5mu` load an AnnData / MuData object.
-  * `build_anndata` assembles the AnnData from in-memory matrices (for a pure-Python caller).
-  * `write_export` writes the flat export directory from an AnnData (used by `prep`; the
-    Seurat path lives in scripts/seurat_to_export.R).
+Ways to get data in:
+  - read_export reads the export folder, the plain files that the link command uses
+    (rna_counts.mtx, atac_counts.mtx, feature lists, barcodes, obs.csv and optionally
+    pairs.csv).
+  - read_h5ad and read_h5mu load an AnnData or MuData file.
+  - build_anndata assembles the AnnData from matrices already in memory.
+  - write_export writes that folder from an AnnData (used by the prep command). Seurat
+    objects are converted with scripts/seurat_to_export.R instead.
 
-Candidate pairs are peaks within +/-`distance` of a gene's TSS. Supply your own pairs table
-(gene, peak) or generate one with `candidate_pairs_by_distance` (`tss_from_gtf` +
-`peaks_from_names` extract the coordinates it needs).
+Candidate pairs are peaks within a set distance of a gene's TSS. Supply your own table of
+(gene, peak) pairs, or build one with candidate_pairs_by_distance, using tss_from_gtf and
+peaks_from_names to get the coordinates.
 """
 from __future__ import annotations
 
@@ -25,25 +25,26 @@ import scipy.sparse as sp
 
 def build_anndata(rna_counts, atac_counts, genes, peaks, barcodes, obs,
                   observable=None, covariate=None):
-    """Assemble the concatenated [RNA|ATAC] AnnData that multiDGD expects.
+    """Combine RNA and ATAC counts into the single AnnData that multiDGD expects.
 
     Parameters
     ----------
     rna_counts, atac_counts : scipy.sparse matrix
-        Raw counts, features x cells (RNA then ATAC).
+        Raw counts, features x cells.
     genes, peaks, barcodes : list of str
-        Feature and cell name lists.
+        Gene, peak and cell names.
     obs : pandas.DataFrame
-        Cell metadata, indexed like ``barcodes``.
+        Cell metadata, in the same order as barcodes.
     observable : str or None, optional
-        Cell-type column; its values drive the GMM components (default: a single "cells" group).
+        Cell type column. Each cell type gets its own mixture component; without it, all
+        cells form one group.
     covariate : str or None, optional
-        Sample/batch column; copied to ``covariate_sample`` as a multiDGD correction factor.
+        Sample or batch column, copied to covariate_sample so multiDGD can correct for it.
 
     Returns
     -------
     anndata.AnnData
-        Cells x [genes|peaks] with ``var['modality']`` set to GEX/ATAC.
+        Cells x (genes, then peaks), with var["modality"] set to GEX or ATAC.
     """
     import anndata as ad
     X = sp.hstack([rna_counts.T.tocsr(), atac_counts.T.tocsr()]).tocsr()
@@ -64,18 +65,18 @@ def build_anndata(rna_counts, atac_counts, genes, peaks, barcodes, obs,
 
 
 def read_export(in_dir):
-    """Read the flat export directory that ``link`` consumes.
+    """Read the export folder that the link command uses.
 
     Parameters
     ----------
     in_dir : str
-        Directory holding ``rna_counts.mtx``, ``atac_counts.mtx``, ``rna_features.txt``,
-        ``atac_features.txt``, ``barcodes.txt``, ``obs.csv``, and optionally ``pairs.csv``.
+        Folder with rna_counts.mtx, atac_counts.mtx, rna_features.txt, atac_features.txt,
+        barcodes.txt, obs.csv and, optionally, pairs.csv.
 
     Returns
     -------
     tuple
-        ``(adata, genes, peaks, pairs)`` where ``pairs`` is a DataFrame or None if absent.
+        (adata, genes, peaks, pairs). pairs is None when pairs.csv is missing.
     """
     import anndata as ad
     rna = scipy.io.mmread(os.path.join(in_dir, "rna_counts.mtx")).tocsr()    # genes x cells
@@ -97,27 +98,28 @@ def read_export(in_dir):
 
 
 def assign_train_val_split(adata, train_fraction=0.8, seed=0, observable="observable"):
-    """Assign a stratified train/validation split to ``adata.obs['train_val_test']``.
+    """Mark each cell as train or validation in adata.obs["train_val_test"].
 
-    No ``test`` label is used on purpose, so a later ``model.predict`` learns representations
-    over all cells. multiDGD requires a validation set (it errors on the correction model
-    without one), which is why the split is assigned here.
+    multiDGD needs a validation set (its batch correction fails without one), so the split
+    is made here. No cells are marked as test, so the later predict step learns a
+    representation for every cell.
 
     Parameters
     ----------
     adata : anndata.AnnData
-        Dataset to label in place.
+        Data to label; changed in place.
     train_fraction : float, optional
-        Fraction of cells labelled ``train``; the rest are ``validation`` (default 0.8).
+        Share of cells marked train; the rest are validation (default 0.8).
     seed : int, optional
-        Split seed (default 0).
+        Random seed for the split (default 0).
     observable : str, optional
-        Cell-type column to stratify on when it has >=2 cells per class (default "observable").
+        Cell type column. The split keeps cell type proportions when every type has at
+        least two cells (default "observable").
 
     Returns
     -------
     anndata.AnnData
-        The same object, with ``obs['train_val_test']`` added.
+        The same object, with the new column added.
     """
     from sklearn.model_selection import train_test_split
     n = adata.n_obs
@@ -135,23 +137,24 @@ def assign_train_val_split(adata, train_fraction=0.8, seed=0, observable="observ
 
 
 def candidate_pairs_by_distance(gene_tss, peaks, distance=250_000):
-    """Pair each gene with the peaks whose center is within +/-``distance`` of its TSS.
+    """Pair each gene with every peak whose center lies within distance of its TSS.
 
-    Runs per chromosome on sorted peak centers via ``searchsorted``.
+    The peak center is c = floor((start + end) / 2), and a pair (gene, peak) is kept when
+    tss - distance <= c <= tss + distance, both ends inclusive.
 
     Parameters
     ----------
     gene_tss : pandas.DataFrame
-        Columns ``[gene, chr, tss]``.
+        Columns gene, chr and tss.
     peaks : pandas.DataFrame
-        Columns ``[peak, chr, start, end]`` (peak id like ``chr1-100-200``).
+        Columns peak, chr, start and end, with peak ids like chr1-100-200.
     distance : int, optional
-        Half-window around the TSS in base pairs (default 250,000).
+        Maximum distance from the TSS on either side, in base pairs (default 250,000).
 
     Returns
     -------
     pandas.DataFrame
-        Candidate pairs with columns ``[gene, peak]``.
+        Candidate pairs, with columns gene and peak.
     """
     pk = peaks.copy()
     pk["center"] = (pk["start"].astype(int) + pk["end"].astype(int)) // 2
@@ -176,24 +179,25 @@ _ATAC = {"ATAC", "atac", "Peaks", "peaks", "accessibility"}
 
 
 def _normalize_modality(adata):
-    """Normalize ``adata.var`` to carry a canonical GEX/ATAC ``modality`` column.
+    """Make sure adata.var has a modality column with the values GEX and ATAC.
 
-    Reads from ``modality`` or ``feature_types`` and maps common aliases (RNA, Peaks, ...).
+    Reads the modality or feature_types column and maps common alternative labels, such as
+    RNA or Peaks.
 
     Parameters
     ----------
     adata : anndata.AnnData
-        Object whose ``var`` is normalized in place.
+        Data whose var table is updated in place.
 
     Returns
     -------
     anndata.AnnData
-        The same object with ``var['modality']`` in {"GEX", "ATAC"}.
+        The same object.
 
     Raises
     ------
     ValueError
-        If no modality column exists or a label cannot be mapped to GEX/ATAC.
+        If there is no modality column, or a label cannot be mapped to GEX or ATAC.
     """
     col = "modality" if "modality" in adata.var else ("feature_types" if "feature_types" in adata.var else None)
     if col is None:
@@ -206,36 +210,36 @@ def _normalize_modality(adata):
 
 
 def read_h5ad(path):
-    """Read a single multi-modal AnnData (.h5ad).
+    """Read a combined RNA and ATAC AnnData file (.h5ad).
 
     Parameters
     ----------
     path : str
-        Path to a ``.h5ad`` whose ``var`` carries ``modality`` or ``feature_types``.
+        Path to the file. Its var table needs a modality or feature_types column.
 
     Returns
     -------
     anndata.AnnData
-        With a normalized GEX/ATAC ``modality`` column.
+        The data, with modality labels standardized to GEX and ATAC.
     """
     import anndata as ad
     return _normalize_modality(ad.read_h5ad(path))
 
 
 def read_h5mu(path, rna="rna", atac="atac"):
-    """Read a MuData (.h5mu) with RNA + ATAC modalities into one concatenated AnnData.
+    """Read a MuData file (.h5mu) and combine its RNA and ATAC parts into one AnnData.
 
     Parameters
     ----------
     path : str
-        Path to the ``.h5mu`` file.
+        Path to the file.
     rna, atac : str, optional
-        Modality keys for the RNA and ATAC assays (defaults "rna" / "atac").
+        Names of the RNA and ATAC modalities in the file (defaults "rna" and "atac").
 
     Returns
     -------
     anndata.AnnData
-        Cells x [genes|peaks] with ``var['modality']`` set.
+        Cells x (genes, then peaks), with var["modality"] set.
     """
     import anndata as ad
     import mudata
@@ -251,29 +255,29 @@ def read_h5mu(path, rna="rna", atac="atac"):
 
 
 def write_export(adata, out_dir, pairs=None, observable="observable", covariate=None):
-    """Write the flat export directory ``link`` reads, from a multi-modal AnnData.
+    """Write the export folder that the link command reads, from an AnnData.
 
-    Splits ``var['modality']`` into RNA/ATAC (raw-count ``X`` expected) and writes the counts
-    (MatrixMarket), feature and barcode lists, ``obs.csv`` (barcode + observable + optional
-    covariate_sample), and ``pairs.csv`` when pairs are supplied.
+    Expects raw counts in adata.X. Writes the RNA and ATAC counts as Matrix Market files,
+    the gene, peak and barcode lists, obs.csv (barcode, cell type and optional batch) and,
+    if given, pairs.csv.
 
     Parameters
     ----------
     adata : anndata.AnnData
-        Multi-modal object with raw counts in ``X``.
+        Combined RNA and ATAC data with raw counts in X.
     out_dir : str
-        Output directory (created if needed).
+        Output folder, created if needed.
     pairs : pandas.DataFrame or None, optional
-        Candidate ``[gene, peak]`` pairs to write as ``pairs.csv``.
+        Candidate pairs (columns gene and peak) to save as pairs.csv.
     observable : str, optional
-        Cell-type column to export (default "observable").
+        Cell type column to export (default "observable").
     covariate : str or None, optional
-        Batch column to export as ``covariate_sample``.
+        Batch column to export as covariate_sample.
 
     Returns
     -------
     str
-        ``out_dir``.
+        The output folder.
     """
     adata = _normalize_modality(adata)
     os.makedirs(out_dir, exist_ok=True)
@@ -298,17 +302,17 @@ def write_export(adata, out_dir, pairs=None, observable="observable", covariate=
 
 
 def peaks_from_names(peak_names):
-    """Parse ``chr-start-end`` peak ids into coordinates.
+    """Split peak ids like chr1-100-200 into chromosome, start and end.
 
     Parameters
     ----------
     peak_names : iterable of str
-        Peak ids like ``chr1-100-200``.
+        Peak ids.
 
     Returns
     -------
     pandas.DataFrame
-        Columns ``[peak, chr, start, end]``.
+        Columns peak, chr, start and end.
     """
     rows = []
     for p in peak_names:
@@ -318,19 +322,19 @@ def peaks_from_names(peak_names):
 
 
 def tss_from_gtf(gtf_path):
-    """Extract each gene's TSS from a GTF (first occurrence per gene name).
+    """Get each gene's TSS from a GTF file, keeping the first entry for each gene name.
 
-    TSS is the ``start`` on the + strand and the ``end`` on the - strand.
+    The TSS is the gene start on the + strand and the gene end on the - strand.
 
     Parameters
     ----------
     gtf_path : str
-        Path to a GTF whose gene lines carry a ``gene_name`` attribute.
+        Path to a GTF whose gene lines have a gene_name attribute.
 
     Returns
     -------
     pandas.DataFrame
-        Columns ``[gene, chr, tss]``.
+        Columns gene, chr and tss.
     """
     import re
     name_re = re.compile(r'gene_name "([^"]+)"')
@@ -355,26 +359,26 @@ def tss_from_gtf(gtf_path):
 
 
 def build_groups(pairs, gene_row, peak_col, direction, max_silenced=0):
-    """Group candidate pairs by the silenced feature for a perturbation direction.
+    """Group candidate pairs by the feature that will be silenced.
 
     Parameters
     ----------
     pairs : pandas.DataFrame
-        Candidate ``[gene, peak]`` pairs.
+        Candidate pairs, with columns gene and peak.
     gene_row : dict
-        Gene name -> within-RNA index.
+        Maps each gene to its index among the RNA features.
     peak_col : dict
-        Peak name -> within-ATAC index.
+        Maps each peak to its index among the ATAC features.
     direction : str
-        ``"gene2peak"`` (silence genes, read peaks) or ``"peak2gene"``.
+        "gene2peak" silences genes and reads peaks; "peak2gene" does the reverse.
     max_silenced : int, optional
-        Cap on the number of silenced features (0 = no cap).
+        Keep at most this many features to silence; 0 keeps all (default 0).
 
     Returns
     -------
     tuple
-        ``(groups, silenced_index, resp_index)`` where ``groups`` maps each silenced feature to
-        its target list, and the two index dicts map names to within-modality indices.
+        (groups, silenced_index, resp_index). groups maps each feature to silence to its
+        candidate targets; the two index dicts map names to positions within each modality.
     """
     pairs = pairs[pairs["gene"].isin(gene_row) & pairs["peak"].isin(peak_col)].copy()
     if direction == "gene2peak":

@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
-# seurat_to_export.R -- convert a Seurat multiome object into the flat export directory that
-# `multidgd-e2g link` reads (rna_counts.mtx, atac_counts.mtx, rna_features.txt, atac_features.txt,
-# barcodes.txt, obs.csv, and optionally pairs.csv).
+# seurat_to_export.R: convert a Seurat multiome object into the export folder that
+# multidgd-e2g link reads (rna_counts.mtx, atac_counts.mtx, rna_features.txt,
+# atac_features.txt, barcodes.txt, obs.csv and optionally pairs.csv).
 #
 # Usage:
 #   Rscript seurat_to_export.R --rds obj.rds --out export_dir \
@@ -9,10 +9,11 @@
 #       [--celltype-col celltype] [--sample-col sample] \
 #       [--pairs pairs.csv | --genebed genes.bed --distance 250000]
 #
-# --celltype-col -> obs 'observable' (sets the number of GMM components).
-# --sample-col   -> obs 'covariate_sample' (batch correction; optional).
-# Candidate pairs: pass --pairs (columns gene,peak) OR --genebed (BED: chr,start,end,gene[,.,strand])
-# to generate peaks within +/- --distance of each gene's TSS (needs GenomicRanges).
+# --celltype-col  cell type column; each cell type gets its own mixture component.
+# --sample-col    batch or sample column, used for batch correction (optional).
+# Candidate pairs: give --pairs (a CSV with columns gene and peak), or --genebed (a BED file
+# with chr, start, end, gene and optionally score and strand) to pair each gene with the
+# peaks within --distance of its TSS. The --genebed option needs GenomicRanges.
 
 suppressPackageStartupMessages({ library(Matrix); library(SeuratObject) })
 
@@ -51,7 +52,7 @@ if (!is.null(samp_col) && samp_col %in% colnames(obj@meta.data))
   obs$covariate_sample <- as.character(obj@meta.data[[samp_col]])
 write.csv(obs, file.path(out_dir, "obs.csv"), row.names = FALSE)
 
-# --- candidate pairs ---
+# Candidate pairs
 if (!is.null(pairs_csv)) {
   file.copy(pairs_csv, file.path(out_dir, "pairs.csv"), overwrite = TRUE)
   cat("copied pairs ->", file.path(out_dir, "pairs.csv"), "\n")
@@ -63,7 +64,7 @@ if (!is.null(pairs_csv)) {
   tss <- ifelse(strand == "-", gend, gstart)
   gr_gene <- GRanges(gchr, IRanges(pmax(tss - distance, 1), tss + distance), gene = gname)
   pk <- do.call(rbind, strsplit(rownames(atac), "-"))
-  # peak represented by its center, matching io.candidate_pairs_by_distance (the Python path)
+  # use peak centers, the same as io.candidate_pairs_by_distance in Python
   pk_center <- (as.integer(pk[, 2]) + as.integer(pk[, 3])) %/% 2L
   gr_peak <- GRanges(pk[, 1], IRanges(pk_center, pk_center), peak = rownames(atac))
   ov <- findOverlaps(gr_gene, gr_peak)
@@ -72,7 +73,7 @@ if (!is.null(pairs_csv)) {
   write.csv(pairs, file.path(out_dir, "pairs.csv"), row.names = FALSE)
   cat("generated", nrow(pairs), "pairs ->", file.path(out_dir, "pairs.csv"), "\n")
 } else {
-  cat("NOTE: no --pairs or --genebed; write pairs.csv (gene,peak) before running `link`.\n")
+  cat("NOTE: no --pairs or --genebed; add pairs.csv (columns gene, peak) before running link.\n")
 }
 
 cat(sprintf("Wrote export -> %s (%d genes x %d cells, %d peaks)\n",

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Consistency test for compute_cell_deltas.
+"""Check that compute_cell_deltas agrees with compute_deltas.
 
-The per-cell delta matrix from `compute_cell_deltas` (one silenced feature) must average, over the same
-detected cells, to the aggregated row that `compute_deltas` produces for that silenced feature. This
-checks the per-cell engine is the un-summed version of the main engine.
+For one silenced feature, the per-cell changes from compute_cell_deltas, averaged over the
+cells where the feature is detected, should equal the row that compute_deltas returns for
+that feature.
 
-Usage (needs a trained multiDGD model + its export dir):
+Usage (needs a trained multiDGD model and its export folder):
   python tests/test_cell_deltas.py --input-dir <export> --save-dir <models> \
       --model-name dgd_x [--direction gene2peak] [--predict-epochs 20]
 """
@@ -33,7 +33,7 @@ def main():
 
     adata, genes, peaks, pairs = e2g_io.read_export(a.input_dir)
     e2g_io.assign_train_val_split(adata)
-    # keep any covariate_ columns so the loaded model's correction factors line up
+    # covariate_ columns are kept so the loaded model's batch correction still lines up
     gene_row = {g: i for i, g in enumerate(genes)}
     peak_col = {p: i for i, p in enumerate(peaks)}
     groups, ai, ri = e2g_io.build_groups(pairs, gene_row, peak_col, a.direction)
@@ -46,7 +46,7 @@ def main():
     silenced = kept[0]
     targets = groups[silenced]
     resp_cols = [ri[t] for t in targets]
-    agg_row = D[kept.index(silenced), resp_cols]     # aggregated mean over detected cells
+    agg_row = D[kept.index(silenced), resp_cols]     # mean over detected cells, from compute_deltas
 
     delta_cells, cell_idx = perturbation.compute_cell_deltas(
         model, silenced, ai, resp_cols, a.direction, cell_batch=a.cell_batch)

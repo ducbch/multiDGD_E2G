@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
-# run_genomewide.sh -- production genome-wide enhancer-gene run via the multidgd-e2g CLI.
-# Trains multiDGD on a full (genome-wide) export, runs the gene2peak perturbation over every
-# gene, and scores into a link table + a saved model. This is a heavy GPU job (hours);
-# visualize_run.ipynb then just LOADS the saved model + link table it produces.
+# run_genomewide.sh: a full genome-wide run with the multidgd-e2g command.
+# Trains multiDGD on a genome-wide export folder, silences every gene (gene2peak), and writes
+# the link table and the saved model. This is a long GPU job (hours); visualize_run.ipynb
+# then only loads the saved model and link table.
 #
-# Requires multiDGD_E2G installed and its environment activated (see ../README.md).
+# Needs multiDGD_E2G installed and its environment active (see ../README.md).
 #
-# Usage (edit the paths, then run directly or submit to your scheduler):
+# Usage (edit the paths, then run directly or through your scheduler):
 #   bash run_genomewide.sh <export_dir> <save_dir> <out.tsv>
-# Submit to SLURM, e.g.:
+# For example, with SLURM:
 #   sbatch --account=<acct> --partition=<gpu_partition> --gres=gpu:1 --mem=192G \
 #          --time=48:00:00 --cpus-per-task=8 --wrap "bash run_genomewide.sh <export> <save> <out>"
 #
-# The export dir is a genome-wide flat export (all genes/peaks + candidate pairs); build it
-# from your object with `multidgd-e2g prep` (.h5ad/.h5mu) or scripts/seurat_to_export.R.
-# Two-sample data -> --batch-correct on (obs 'covariate_sample'). Defaults (500 epochs, 20
-# predict epochs, n_bg 500, seed 0, cell_batch 8192) match a production run.
+# The export folder must cover all genes and peaks and include candidate pairs. Build it with
+# multidgd-e2g prep (from .h5ad or .h5mu) or scripts/seurat_to_export.R. For data from more
+# than one sample, keep --batch-correct on (it uses the obs column covariate_sample). The
+# defaults (500 epochs, 20 predict epochs, 500 background features, seed 0, batches of 8192
+# cells) are the ones we use for full runs.
 
 set -eo pipefail
 cd "$(dirname "$0")"

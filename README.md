@@ -6,10 +6,10 @@ multiDGD_E2G links cis-regulatory elements (ATAC-seq peaks) to their target gene
 single-cell multimodal (RNA + ATAC) data, using in-silico perturbation of a trained
 [multiDGD](https://github.com/Center-for-Health-Data-Science/multiDGD) generative model. It
 silences a feature, refits the per-cell latent, decodes, and measures the predicted change in
-the partner modality — then scores that change into a calibrated link statistic. multiDGD
+the partner modality, then scores that change into a calibrated link statistic. multiDGD
 introduced this perturbation idea as a **proof of concept** (per-gene, small scale); multiDGD_E2G
-develops it into a usable tool with **two** additions: (1) a **cell-batched perturbation** that
-runs it genome-wide with bounded GPU memory, and (2) an **accessibility-matched null** that keeps
+develops it into a usable tool with **two** additions: (1) a **perturbation mini-batched over
+cells** that runs it genome-wide with bounded GPU memory, and (2) an **accessibility-matched null** that keeps
 the ranking from being dominated by peak accessibility.
 
 Method background: Schuster et al., *Nat Commun* 15, 10031 (2024),
@@ -22,14 +22,14 @@ Method background: Schuster et al., *Nat Commun* 15, 10031 (2024),
 A trained multiDGD model is an encoder-less deep generative model: each cell's latent is a free
 parameter under a Gaussian-mixture prior, and one shared decoder turns it into the model's
 predicted RNA and ATAC signal for that cell. Silencing a feature and reading the model's predicted
-response in the *other* modality is a natural way to propose regulatory links — multiDGD's proof of
+response in the *other* modality is a natural way to propose regulatory links: multiDGD's proof of
 concept.
 
 Two practical problems stand between that idea and a genome-wide tool: the perturbation's decode is
 too large for an ordinary GPU, and its raw effect is dominated by how accessible each peak already
 is. [Scalability](#scalability) and
 [Removing the accessibility bias](#removing-the-accessibility-bias-matched-null) are how
-multiDGD_E2G solves each. Everything else — model, decoder, training — is multiDGD's, wrapped
+multiDGD_E2G solves each. Everything else (model, decoder, training) is multiDGD's, wrapped
 behind a single adapter module, plus a calibrated significance score and peak-gene I/O.
 
 ---
@@ -41,13 +41,25 @@ The original whole-matrix perturbation materializes the full decode on the GPU, 
 one chunk at a time) bounds the footprint to a single chunk, so the
 same analyses run on a 48 GB card. Measured on brain multiome data (`gene2peak`, latent 20):
 
-| Cell type | cells | peaks | whole-matrix | cell-batched (`cell_batch=8192`) |
+| Cell type | cells | peaks | whole-matrix | mini-batched (`cell_batch=8192`) |
 |-----------|------:|------:|--------------|----------------------------------|
-| Oligodendrocytes | 34,784 | 107,651 | ~80 GB — exceeds A100 (80 GB) | 12.6 GB — runs on A40/L40 (48 GB) |
-| Excitatory | 39,884 | 176,001 | ~85 GB — exceeds A100 (80 GB) | 23.4 GB — runs on A40/L40 (48 GB) |
+| Oligodendrocytes | 34,784 | 107,651 | ~80 GB, exceeds A100 (80 GB) | 12.6 GB, runs on A40/L40 (48 GB) |
+| Excitatory | 39,884 | 176,001 | ~85 GB, exceeds A100 (80 GB) | 23.4 GB, runs on A40/L40 (48 GB) |
 
-The chunked result is numerically equivalent to the whole-matrix result; a runtime reference and
-the equivalence details are in [DEEP_README.md](DEEP_README.md).
+![GPU memory: whole-matrix vs mini-batched](fig/scalability_memory.png)
+
+*Bars for the two larger cell types are extrapolated: they OOM before finishing whole-matrix.
+Astrocytes measured at `cell_batch=512`; the two larger at the `cell_batch=8192` default.*
+
+The chunked result matches the whole-matrix result to **float32 round-off**: the mean per-pair
+z-score difference is ~2×10⁻⁶ (median < 1×10⁻⁶):
+
+![Whole-matrix vs mini-batched: per-pair z-scores](fig/exactness.png)
+
+*Per-pair z-scores in both cell types tested (Microglia 14,828 and Astrocytes 21,946 gene–peak
+pairs): Pearson r > 0.99999, mean |difference| ~2×10⁻⁶, max < 1×10⁻³. The only source of
+difference is float32 summation order. Full details and a runtime reference are in
+[DEEP_README.md](DEEP_README.md).*
 
 ---
 
@@ -57,15 +69,15 @@ The raw perturbation effect is confounded by how accessible a peak already is. T
 each peak's accessibility as a fraction of the cell's total ATAC signal (the fractions sum to 1),
 so silencing a gene shifts most of the change onto the peaks that are already most accessible. The
 raw effect size (`|delta|`) is therefore largest right at the TSS and decays to about a third
-within 2 kb — a ranking **dominated by promoters and other highly accessible peaks** rather than
+within 2 kb, giving a ranking **dominated by promoters and other highly accessible peaks** rather than
 distal enhancers. multiDGD notes the same issue (`delta` "is not independent of mean availability",
 Schuster et al. 2024, Supplementary Fig. 21) but does not correct for it.
 
 multiDGD_E2G corrects it with an **accessibility-matched null** (`--bg matched`, the **default**): a
 peak's effect is z-scored against other peaks of the **same predicted baseline accessibility**,
 instead of against random distal peaks. A highly accessible promoter peak is then judged only
-against equally accessible peaks, so it is no longer called significant just for being accessible —
-the same control Signac's `LinkPeaks` and FigR apply to their correlations. The result: the
+against equally accessible peaks, so it is no longer called significant just for being accessible
+(the same control Signac's `LinkPeaks` and FigR apply to their correlations). The result: the
 association score is **flat with distance to the TSS**, and links are no longer promoter-dominated.
 The alternative `--bg random` skips this correction and is kept only for benchmark comparison.
 
@@ -113,7 +125,7 @@ python -c "import multidgd_e2g; print(multidgd_e2g.__version__)"
 ## Quick Start
 
 A full run is: prepare inputs → train the multiDGD model → perturb & score. The `link` command
-does the last two in one step, and it does **not** auto-train — pass `--train` the first time
+does the last two in one step, and it does **not** auto-train: pass `--train` the first time
 (fits the model from scratch), then `--load` to reuse that model.
 
 See [`examples/`](examples/EXAMPLES_README.md) for a small, self-contained input-conversion
@@ -138,7 +150,7 @@ export_dir/
   pairs.csv           # candidate gene,peak pairs
 ```
 
-You do not have to write these files by hand — convert your existing object to the export
+You do not have to write these files by hand: convert your existing object to the export
 directory with one of the provided helpers (each also generates `pairs.csv` when given a gene
 model, or copies a `--pairs`/`--gtf` you supply):
 
@@ -182,14 +194,14 @@ multidgd-e2g link \
 
 ### 3. Reuse the trained model (`--load`)
 
-Later runs skip training — e.g. the other direction:
+Later runs skip training, e.g. the other direction:
 
 ```bash
 multidgd-e2g link --load --input-dir export_dir --save-dir model_dir --model-name dgd_mydata \
   --direction peak2gene --out mydata_e2g_peak2gene.tsv
 ```
 
-### 4. Re-score under a different null — no GPU
+### 4. Re-score under a different null (no GPU)
 
 Deltas are cached, so changing the null/sidedness re-runs only the (CPU) scoring:
 
@@ -202,7 +214,7 @@ multidgd-e2g link --reuse-deltas --input-dir export_dir --save-dir model_dir \
 
 ## Python API
 
-The same pipeline as callable functions — an **alternative** to the CLI (steps 2-4), for notebooks
+The same pipeline as callable functions, an **alternative** to the CLI (steps 2-4), for notebooks
 or custom pipelines where you want the intermediate objects (`D`, `records`) in hand. Swap
 `io.read_export` for `io.build_anndata(...)` to work from your own matrices without an export directory.
 
@@ -229,7 +241,7 @@ records_to_p2g(records).to_csv("mydata_e2g.tsv", sep="\t", index=False)
 
 ## Options
 
-### `--direction` — which feature is perturbed
+### `--direction`: which feature is perturbed
 
 | Direction | What it does | Silenced |
 |-----------|--------------|---------|
@@ -239,14 +251,14 @@ records_to_p2g(records).to_csv("mydata_e2g.tsv", sep="\t", index=False)
 Both reuse the *same* trained model (the model is direction-agnostic). `peak2gene` has many
 more silenced features (peaks ≫ genes), so it is proportionally slower.
 
-### `--bg` — the null background
+### `--bg`: the null background
 
 | Background | Description |
 |------------|-------------|
-| `matched` (default) | Compare each peak's effect to peaks of the same predicted accessibility — controls for the accessibility bias (see [Removing the accessibility bias](#removing-the-accessibility-bias-matched-null)). |
+| `matched` (default) | Compare each peak's effect to peaks of the same predicted accessibility; controls for the accessibility bias (see [Removing the accessibility bias](#removing-the-accessibility-bias-matched-null)). |
 | `random` | Compare to random distal peaks. More sensitive, but promoter-inflated; for benchmark comparison, not the discovery default. |
 
-### `--cell-batch` — memory/speed knob
+### `--cell-batch`: memory/speed knob
 
 Cells per decode chunk: larger uses more GPU memory but runs faster (fewer chunks); the result
 is identical regardless of the value. Cell types with `n_cells ≤ cell_batch` run in one chunk.
@@ -265,7 +277,7 @@ is identical regardless of the value. Cell types with `n_cells ≤ cell_batch` r
 | `peak` | Peak id (`chr-start-end`) |
 | `peak_chr`, `peak_start`, `peak_end` | Parsed peak coordinates |
 | `gene` | Gene name |
-| `score` | `-log10(pvalue)` — higher = more significant (the ranking value) |
+| `score` | `-log10(pvalue)`; higher = more significant (the ranking value) |
 | `delta` | Mean predicted change of the target under silencing (raw model output) |
 | `zscore` | Standardized delta vs the background null |
 | `pvalue` | 1-sided (activating-tail) p-value |
@@ -277,7 +289,7 @@ is identical regardless of the value. Cell types with `n_cells ≤ cell_batch` r
 
 ## Method details
 
-The perturbation, the exactness argument for cell-batching, the scoring math, and a
+The perturbation, the exactness argument for mini-batching, the scoring math, and a
 performance/memory reference are in [DEEP_README.md](DEEP_README.md).
 
 ---
